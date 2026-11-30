@@ -1,5 +1,5 @@
 detector:
-  model: yolo26s.pt
+  model: pigeon_detector/data/models/yolo26n.pt
   epochs: 25
   device: 0
   batch: 4

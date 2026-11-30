@@ -20,3 +20,5 @@ data/testdata/output/
 .venv/
 data/models/*.part
 data/testdata/pigeons/*.part
+
+*.pt

@@ -16,7 +16,7 @@ fieldset label{border-bottom:3px solid var(--box);padding:.15rem .25rem;cursor:p
 p{color:#bdccc6}
 </style>
 <h1>Review captures</h1><div class="toolbar"><button id="prev">Previous</button> <button id="next">Next</button>
-<button id="save">Review complete</button> <button id="delete-image" disabled>Delete image…</button>
+<button id="save">Review complete</button> <button id="delete-image" disabled>Delete image</button> <button id="undo-delete" disabled>Undo delete</button>
 <label><input id="hide-reviewed" type="checkbox" checked> Hide reviewed</label>
 <output id="review-count" aria-live="polite"></output><output id="status"></output>
 <span id="edit-state" role="status" style="color:orange" hidden>Modified · Not saved</span>
@@ -29,10 +29,25 @@ p{color:#bdccc6}
 <label><input type="radio" name="box-label" value="2" checked> Uncertain</label>
 </fieldset>
 <button id="del">Delete selected box</button></div>
-<p>Scroll over the image to zoom. Press A for the previous label or S for the next. With no box selected, Left and Right open the previous and next captures. With a box selected, arrow keys move it one image pixel. Delete removes the selected box. With no box selected, Delete asks you to confirm image deletion. Drag on empty space to add a box. Drag a box to move it or drag its lower-right corner to resize. Orange suggestions need a bird label or deletion.</p>
+<p>Press Enter to mark the current capture as reviewed. Scroll over the image to zoom. Press A for the previous label or S for the next. With no box selected, Left and Right open the previous and next captures. With a box selected, arrow keys move it one image pixel. Delete removes the selected box. With no box selected, press Delete to remove one capture or hold it to remove up to eight captures per second. Drag on empty space to add a box. Drag a box to move it or drag its lower-right corner to resize. Orange suggestions need a bird label or deletion.</p>
+<footer><small id="capture-time"></small></footer>
 <script type="module">
 const records=await (await fetch('/records?include_status=1')).json(), ctx=cv.getContext('2d');
 const deleteImage=document.querySelector('#delete-image');
+const undoDelete=document.querySelector('#undo-delete');
+const captureTime=document.querySelector('#capture-time');
+const dateFormat=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'long'});
+const deletions=[];
+function rememberDeletion(entry){
+ deletions.push(entry);
+ undoDelete.disabled=false;
+}
+function forgetBoxDeletions(){
+ for(let index=deletions.length-1;index>=0;index--){
+  if(deletions[index].box)deletions.splice(index,1);
+ }
+ undoDelete.disabled=!deletions.length;
+}
 const hideReviewed=document.querySelector('#hide-reviewed');
 const status=document.querySelector('#status');
 const labelOptions=[...document.querySelectorAll('input[name="box-label"]')];
@@ -84,22 +99,31 @@ async function load(n){
   if(!response.ok)throw new Error('Capture unavailable');
   const d=await response.json();
   const photo=new Image();photo.src='/files/'+encodeURIComponent(d.image);await photo.decode();
-  i=n;img=photo;boxes=d.boxes;selected=-1;setDirty(false);cv.width=img.width;cv.height=img.height;zoom=1;sizeImage();viewport.scrollTo(0,0);
+  forgetBoxDeletions();i=n;img=photo;boxes=d.boxes;selected=-1;setDirty(false);cv.width=img.width;cv.height=img.height;zoom=1;sizeImage();viewport.scrollTo(0,0);
+  const created=visible[n].created;
+  const date=new Date(created*1000);
+  captureTime.textContent=Number.isFinite(created)&&Number.isFinite(date.getTime())
+   ? 'Captured '+dateFormat.format(date) : 'Capture time unavailable';
   statusText(d.reviewed?'Reviewed':'Pending');draw();
  }catch{
+  if(!img)clearCapture();
   status.textContent='Could not load the capture. Try again.';
  }finally{
   loading=false;deleteImage.disabled=!img;
  }
 }
 function statusText(s){status.textContent=(i+1)+' / '+visible.length+' · '+s}
-function clearCapture(){
+function clearCapture(keepFrame=false){
+ forgetBoxDeletions();
  deleteImage.disabled=true;img=null;boxes=[];selected=-1;i=0;setDirty(false);
- ctx.clearRect(0,0,cv.width,cv.height);
+ if(!keepFrame){
+  captureTime.textContent='';
+  ctx.clearRect(0,0,cv.width,cv.height);
+ }
 }
 function showList(n){
- clearCapture();
- if(visible.length)load(Math.min(n,visible.length-1));
+ clearCapture(visible.length>0);
+ if(visible.length)return load(Math.min(n,visible.length-1));
  else status.textContent=records.length?'All captures reviewed':'Import captures first';
 }
 function draw(){ctx.drawImage(img,0,0);boxes.forEach(([x,y,r,b,c],k)=>{
@@ -135,11 +159,29 @@ document.querySelector('#labels').onchange=e=>{
  if(selected>=0){boxes[selected][4]=Number(e.target.value);setDirty(true);draw()}
 };
 function deleteSelected(){
- if(selected<0||drag)return;
+ if(selected<0||drag||loading||save.disabled)return;
+ rememberDeletion({box:boxes[selected],index:selected});
  boxes.splice(selected,1);selected=-1;setDirty(true);draw()
 }
 del.onclick=deleteSelected;
+let deleteHold=null;
+async function deleteWhileHeld(hold){
+ while(deleteHold===hold&&selected<0){
+  const started=performance.now();
+  if(!await removeCurrentImage())break;
+  if(deleteHold!==hold||!img)break;
+  await new Promise(resolve=>setTimeout(resolve,Math.max(0,125-(performance.now()-started))));
+ }
+}
+document.addEventListener('keyup',e=>{if(e.key==='Delete')deleteHold=null});
+window.addEventListener('blur',()=>{deleteHold=null});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)deleteHold=null});
 document.addEventListener('keydown',e=>{
+ if(e.key==='Enter'&&!e.isComposing){
+  e.preventDefault();
+  if(!e.repeat)save.click();
+  return;
+ }
  const key=e.key.toLowerCase();
  if(key==='a'||key==='s'){
   if(!img||drag||loading||save.disabled||e.altKey||e.ctrlKey||e.metaKey||e.isComposing)return;
@@ -166,13 +208,16 @@ document.addEventListener('keydown',e=>{
   e.preventDefault();
   if(e.repeat)return;
   if(selected>=0)deleteSelected();
-  else deleteImage.click();
+  else if(img&&!save.disabled){
+   deleteHold={};
+   deleteWhileHeld(deleteHold);
+  }
  }
 });
-deleteImage.onclick=async()=>{
+deleteImage.onclick=removeCurrentImage;
+async function removeCurrentImage(){
  if(!img||loading||save.disabled||drag)return;
  const record=visible[i];
- if(!confirm(`Delete "${record.id}" and its annotations from the review workspace?`))return;
  loading=true;deleteImage.disabled=true;
  try{
   const response=await fetch('/records/'+encodeURIComponent(record.id),{method:'DELETE'});
@@ -188,8 +233,41 @@ deleteImage.onclick=async()=>{
  }finally{
   loading=false;deleteImage.disabled=false;
  }
+ rememberDeletion({record,index:records.indexOf(record),editedBoxes:dirty?boxes:null});
  records.splice(records.indexOf(record),1);
- updateList();showList(i);
+ updateList();await showList(i);
+ return true;
+}
+undoDelete.onclick=async()=>{
+ if(loading||save.disabled||drag||!deletions.length)return;
+ const entry=deletions.at(-1);
+ if(entry.box){
+  selected=Math.min(entry.index,boxes.length);
+  boxes.splice(selected,0,entry.box);
+  labelOptions.forEach((option,index)=>{option.checked=index===entry.box[4]});
+  setDirty(true);draw();
+ }else{
+  if(dirty&&!confirm('Discard unsaved edits?'))return;
+  loading=true;
+  try{
+   const response=await fetch('/records/'+encodeURIComponent(entry.record.id)+'/restore',{method:'POST'});
+   if(!response.ok){
+    const detail=await response.json().catch(()=>null);
+    status.textContent=detail?.error||'Restore failed. Restart the reviewer and try again.';
+    return;
+   }
+  }catch{
+   status.textContent='Could not reach the reviewer. Try undo again.';
+   return;
+  }finally{loading=false}
+  records.splice(entry.index,0,entry.record);
+  if(entry.record.reviewed)hideReviewed.checked=false;
+  updateList();clearCapture();
+  await load(visible.indexOf(entry.record));
+  if(img&&entry.editedBoxes){boxes=entry.editedBoxes;setDirty(true);draw()}
+ }
+ deletions.pop();
+ undoDelete.disabled=!deletions.length;
 };
 save.onclick=async()=>{
  if(!img||drag||loading||save.disabled)return;

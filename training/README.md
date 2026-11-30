@@ -27,7 +27,7 @@ Visit http://localhost:5000 in Windows. Correct boxes and approve each frame, in
 .venv/bin/python pigeon_detector/training/workflow.py export dataset-001 run2
 ```
 
-Classifier training needs both labels in the training split. With validation crops, the classifier saves the checkpoint with the lowest validation loss. Without validation crops, it trains on the training split and saves the final epoch. Evaluation needs a populated test split. Capture groups use the UTC capture day or, when timestamps are missing, the source folder. For updates, reuse the same working directory and choose fresh dataset and run names.
+Classifier training writes per-epoch metrics to `classifier_history.csv` (epoch index starts at 0) and plots accuracy and loss in `classifier_curves.png` (epochs start at 1) inside the run folder. Classifier training needs both labels in the training split. With validation crops, the classifier saves the checkpoint with the lowest validation loss. Without validation crops, it trains on the training split and saves the final epoch. Evaluation needs a populated test split. Prepare randomly assigns eligible images to 80% train, 10% validation, and 10% test by default. Use `--split 70 20 10` to change the percentages. The same set of capture IDs produces the same split. For updates, reuse the same working directory and choose fresh dataset and run names.
 
 Edit [config.yaml](config.yaml) for model and training settings. Both train commands load it automatically, and `--epochs` overrides the YAML for one run.
 

@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import math
+import random
 import shutil
 import subprocess
 import sys
@@ -21,6 +23,8 @@ def review(device_data):
     elif device_data != REPO / "device-data":
         raise SystemExit(f"Capture folder does not exist: {device_data}")
 
+    # Older imports omitted the device timestamp from the review record.
+    source_records = {p.stem: p for p in sorted(device_data.rglob("*.json"))}
     from flask import Flask, request, send_from_directory, jsonify
     app = Flask(__name__)
     @app.get("/")
@@ -28,36 +32,77 @@ def review(device_data):
         return Path(__file__).with_name("review.html").read_text()
     @app.get("/records")
     def records():
-        paths = sorted(ROOT.glob("*.json"))
+        ordered = []
+        for path in ROOT.glob("*.json"):
+            record = json.loads(path.read_text())
+            created = record.get("created")
+            if created is None and path.stem in source_records:
+                try:
+                    created = json.loads(source_records[path.stem].read_text()).get("created")
+                except (OSError, ValueError):
+                    pass
+            try:
+                timestamp = float(created)
+            except (TypeError, ValueError):
+                timestamp = float("inf")
+            if not math.isfinite(timestamp):
+                timestamp = float("inf")
+            ordered.append((timestamp, path.stem, bool(record.get("reviewed"))))
+        ordered.sort()
         if request.args.get("include_status") == "1":
             return jsonify([
-                {"id": path.stem, "reviewed": bool(json.loads(path.read_text()).get("reviewed"))}
-                for path in paths
+                {"id": name, "reviewed": reviewed, "created": timestamp if math.isfinite(timestamp) else None}
+                for timestamp, name, reviewed in ordered
             ])
-        return jsonify([path.stem for path in paths])
+        return jsonify([name for _, name, _ in ordered])
     @app.get("/files/<name>")
     def file(name):
         return send_from_directory(ROOT.resolve(), name)
+    def capture_image(record):
+        filename = json.loads(record.read_text())["image"]
+        image = Path(filename)
+        if image.name != filename or image.stem != record.stem or image.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+            raise ValueError("Invalid image filename")
+        return image
+
+    deleted = ROOT / ".deleted"
+
+    def move_capture(record, destination):
+        image = capture_image(record)
+        destination.mkdir(exist_ok=True)
+        target = destination / record.name
+        if target.exists() or (destination / image).exists():
+            raise FileExistsError("Capture already exists at destination")
+        record.rename(target)
+        try:
+            (record.parent / image).rename(destination / image)
+        except OSError:
+            target.rename(record)
+            raise
+
     @app.delete("/records/<name>")
     def delete_capture(name):
         record = ROOT / (name + ".json")
         try:
-            if not record.exists():
-                return "", 204
-            filename = json.loads(record.read_text())["image"]
-            image = Path(filename)
-            if image.name != filename or image.stem != name or image.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
-                return jsonify(error="The record has an invalid image filename."), 400
-            # Remember deletions when the same device folder is imported again.
-            deleted = ROOT / ".deleted"
-            deleted.mkdir(exist_ok=True)
-            (deleted / record.name).touch()
-            (ROOT / image).unlink(missing_ok=True)
-            record.unlink()
+            if record.exists():
+                move_capture(record, deleted)
         except (ValueError, KeyError, TypeError):
             return jsonify(error="The capture record has invalid image metadata."), 400
         except OSError as exc:
-            return jsonify(error=f"Could not delete {exc.filename}: {exc.strerror}"), 500
+            return jsonify(error=f"Could not delete capture: {exc}"), 500
+        return "", 204
+
+    @app.post("/records/<name>/restore")
+    def restore_capture(name):
+        record = deleted / (name + ".json")
+        try:
+            if not record.exists():
+                return ("", 204) if (ROOT / record.name).exists() else (jsonify(error="Deleted capture unavailable."), 404)
+            move_capture(record, ROOT)
+        except (ValueError, KeyError, TypeError):
+            return jsonify(error="No recoverable annotations for this capture."), 400
+        except OSError as exc:
+            return jsonify(error=f"Could not restore capture: {exc}"), 409
         return "", 204
 
     @app.post("/save/<name>")
@@ -77,8 +122,10 @@ def review(device_data):
     app.run(host="127.0.0.1", threaded=False)
 
 
-def prepare(out, include_test_photos=False):
+def prepare(out, include_test_photos=False, percentages=(80, 10, 10)):
     import yaml
+    if min(percentages) < 0 or sum(percentages) != 100:
+        raise SystemExit("Split percentages must be nonnegative and sum to 100.")
     out.mkdir(parents=True, exist_ok=False)
     manifest = {}
     unreviewed = skipped_test_photos = 0
@@ -91,6 +138,22 @@ def prepare(out, include_test_photos=False):
             skipped_test_photos += 1
             continue
         manifest[path.stem] = d
+
+    ids = list(manifest)
+    random.Random(0).shuffle(ids)
+    splits = ("train", "val", "test")
+    quotas = [len(ids) * percent for percent in percentages]
+    counts = [quota // 100 for quota in quotas]
+    # Allocate leftover images to the splits with the largest remainders.
+    for index in sorted(range(3), key=lambda i: quotas[i] % 100, reverse=True)[:len(ids) - sum(counts)]:
+        counts[index] += 1
+    start = 0
+    for split, count in zip(splits, counts):
+        for capture_id in ids[start:start + count]:
+            manifest[capture_id]["split"] = split
+        start += count
+    print("Split: " + ", ".join(f"{count} {split}" for split, count in zip(splits, counts)))
+    for capture_id, d in manifest.items():
         split = d["split"]
         image = ROOT / d["image"]
         images = out / "images" / split
@@ -106,8 +169,8 @@ def prepare(out, include_test_photos=False):
                 if c < 2:
                     dest = out / "crops" / split / str(c)
                     dest.mkdir(parents=True, exist_ok=True)
-                    frame.crop((int(x),int(y),max(int(x)+1,int(r)),max(int(y)+1,int(b)))).save(dest / f"{path.stem}-{i}.png")
-        (labels / path.name).with_suffix(".txt").write_text("\n".join(lines))
+                    frame.crop((int(x),int(y),max(int(x)+1,int(r)),max(int(y)+1,int(b)))).save(dest / f"{capture_id}-{i}.png")
+        (labels / f"{capture_id}.txt").write_text("\n".join(lines))
     (out/"manifest.json").write_text(json.dumps(manifest,indent=2))
     (out/"birds.yaml").write_text(yaml.safe_dump(dict(path=str(out.resolve()),train="images/train",val="images/val",test="images/test",names=["bird"])))
     print(f"Prepared {len(manifest)} images in {out}. Skipped {unreviewed} unreviewed captures and {skipped_test_photos} reviewed test photos.")
@@ -148,21 +211,47 @@ def classifier(data, run, settings):
         str(run / "classifier.keras"), save_best_only=validation is not None,
         monitor="val_loss" if validation is not None else "loss",
     )
-    model.fit(train, validation_data=validation, epochs=settings["epochs"], callbacks=[checkpoint])
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import MaxNLocator
+
+    logger = tf.keras.callbacks.CSVLogger(str(run / "classifier_history.csv"))
+    history = model.fit(train, validation_data=validation, epochs=settings["epochs"],
+                        callbacks=[checkpoint, logger])
+    figure = Figure(figsize=(9, 4), layout="constrained")
+    epochs = [epoch + 1 for epoch in history.epoch]
+    for axis, metric in zip(figure.subplots(1, 2), ("accuracy", "loss")):
+        axis.plot(epochs, history.history[metric], marker=".", label="Training")
+        if validation is not None:
+            axis.plot(epochs, history.history[f"val_{metric}"], marker=".", label="Validation")
+        axis.set(xlabel="Epoch", ylabel=metric.capitalize())
+        axis.xaxis.set_major_locator(MaxNLocator(integer=True))
+        axis.legend()
+    figure.savefig(run / "classifier_curves.png", dpi=150)
+
+
+def export_detector(data, run):
+    from ultralytics import YOLO
+
+    exported = Path(YOLO(run/"detector/weights/best.pt").export(format="tflite",int8=True,data=str(data/"birds.yaml")))
+    files = list(exported.parent.glob("*full_integer_quant.tflite"))
+    if len(files) != 1:
+        raise RuntimeError(f"Expected one full integer detector in {exported.parent}")
+    return files[0]
 
 
 def export(data,run, detector_file=None):
-    import tensorflow as tf
-    import numpy as np
-    from ultralytics import YOLO
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
     bundle = run/"bundle"
     bundle.mkdir(exist_ok=True)
     if detector_file is None:
-        exported = Path(YOLO(run/"detector/weights/best.pt").export(format="tflite",int8=True,data=str(data/"birds.yaml")))
-        files = list(exported.parent.glob("*full_integer_quant.tflite"))
-        if len(files) != 1:
-            raise RuntimeError(f"Expected one full integer detector in {exported.parent}")
-        detector_file = files[0]
+        # onnx2tf switches TensorFlow to legacy Keras inside the detector exporter.
+        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+            detector_file = pool.submit(export_detector, data, run).result()
+
+    import tensorflow as tf
+    import numpy as np
     detector_target = bundle / "detector.tflite"
     if detector_file.resolve() != detector_target.resolve():
         shutil.copyfile(detector_file, detector_target)
@@ -205,6 +294,8 @@ if __name__ == "__main__":
         else:
             sub.add_argument("data", help="dataset name under datasets/ or an explicit path")
         if cmd=="prepare":
+            sub.add_argument("--split", nargs=3, type=int, default=(80, 10, 10),
+                             metavar=("TRAIN", "VAL", "TEST"), help="split percentages (default: 80 10 10)")
             sub.add_argument("--include-test-photos", action="store_true", help="include reviewed device test photos")
         if cmd.startswith("train") or cmd=="export":
             sub.add_argument("run", help="run name under runs/ or an explicit path")
@@ -218,7 +309,7 @@ if __name__ == "__main__":
     if hasattr(a, "run"):
         a.run = output_path(a.run, "runs", existing=a.cmd == "export")
     if a.cmd=="review": review(a.device_data)
-    elif a.cmd=="prepare": prepare(a.data, a.include_test_photos)
+    elif a.cmd=="prepare": prepare(a.data, a.include_test_photos, a.split)
     elif a.cmd=="export": export(a.data,a.run,a.detector_file)
     else:
         import yaml
